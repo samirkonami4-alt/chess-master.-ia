@@ -1,0 +1,142 @@
+package com.chessmasterai
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.view.View
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ProgressBar
+import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import org.json.JSONObject
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+class MainActivity : AppCompatActivity() {
+    private val client = OkHttpClient.Builder()
+        .callTimeout(20, TimeUnit.SECONDS).build()
+
+    private lateinit var previewView: PreviewView
+    private lateinit var fenInput: EditText
+    private lateinit var resultText: TextView
+    private lateinit var progress: ProgressBar
+
+    private val cameraPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) startCamera()
+        else resultText.text = "يرجى السماح باستخدام الكاميرا من إعدادات الهاتف."
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        previewView = findViewById(R.id.cameraPreview)
+        fenInput = findViewById(R.id.fenInput)
+        resultText = findViewById(R.id.resultText)
+        progress = findViewById(R.id.progress)
+
+        fenInput.setText("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+
+        findViewById<Button>(R.id.cameraButton).setOnClickListener {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED) startCamera()
+            else cameraPermission.launch(Manifest.permission.CAMERA)
+        }
+
+        findViewById<Button>(R.id.analyzeButton).setOnClickListener {
+            analyzePosition(fenInput.text.toString().trim())
+        }
+    }
+
+    private fun startCamera() {
+        val providerFuture = ProcessCameraProvider.getInstance(this)
+        providerFuture.addListener({
+            try {
+                val provider = providerFuture.get()
+                val preview = Preview.Builder().build().also {
+                    it.setSurfaceProvider(previewView.surfaceProvider)
+                }
+                provider.unbindAll()
+                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview)
+            } catch (e: Exception) {
+                resultText.text = "تعذّر تشغيل الكاميرا: ${e.localizedMessage}"
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun analyzePosition(fen: String) {
+        if (fen.isBlank() || fen.split(" ").size < 4) {
+            resultText.text = "صيغة FEN غير مكتملة. أدخل وضعية صحيحة."
+            return
+        }
+        progress.visibility = View.VISIBLE
+        resultText.text = "جارٍ تحليل الوضعية..."
+        val encoded = URLEncoder.encode(fen, "UTF-8")
+        val url = "https://lichess.org/api/cloud-eval?fen=$encoded&multiPv=3&variant=standard"
+        val request = Request.Builder().url(url)
+            .header("User-Agent", "ChessMasterAI-Android/1.0").get().build()
+
+        client.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                runOnUiThread {
+                    progress.visibility = View.GONE
+                    resultText.text = "فشل الاتصال. تحقق من الإنترنت ثم أعد المحاولة.\n${e.localizedMessage}"
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val body = response.body?.string().orEmpty()
+                runOnUiThread { progress.visibility = View.GONE }
+                if (!response.isSuccessful) {
+                    runOnUiThread {
+                        resultText.text = if (response.code == 404)
+                            "لا توجد نتيجة مخزّنة لهذه الوضعية في خدمة التحليل السحابي. جرّب وضعية أخرى."
+                        else "تعذّر التحليل (HTTP ${response.code}). حاول لاحقاً."
+                    }
+                    return
+                }
+                try {
+                    val json = JSONObject(body)
+                    val pvs = json.optJSONArray("pvs")
+                    val output = StringBuilder()
+                    output.append("عمق التحليل: ").append(json.optInt("depth", 0)).append("\n")
+                    output.append("عدد النقلات المقترحة: ").append(pvs?.length() ?: 0).append("\n\n")
+                    if (pvs == null || pvs.length() == 0) {
+                        output.append("لم تُرجع الخدمة نقلات لهذه الوضعية.")
+                    } else {
+                        for (i in 0 until minOf(3, pvs.length())) {
+                            val pv = pvs.getJSONObject(i)
+                            val moves = pv.optString("moves", "").split(" ")
+                            val best = moves.firstOrNull().orEmpty()
+                            val score = if (pv.has("cp")) "تقييم: ${pv.optInt("cp")} سنتي-بيدق"
+                                        else "تقييم مات: ${pv.optInt("mate")}"
+                            output.append("الخيار ${i + 1}: ").append(best)
+                                .append("\n").append(score).append("\n")
+                                .append("تسلسل التحليل: ").append(moves.take(8).joinToString(" "))
+                                .append("\n\n")
+                        }
+                        output.append("ملاحظة: النقلات المعروضة تخص اللاعب الذي عليه الدور في FEN.")
+                    }
+                    runOnUiThread { resultText.text = output.toString() }
+                } catch (e: Exception) {
+                    runOnUiThread { resultText.text = "تعذّرت قراءة نتيجة التحليل: ${e.localizedMessage}" }
+                }
+            }
+        })
+    }
+}
